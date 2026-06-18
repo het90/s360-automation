@@ -1,0 +1,123 @@
+name: S360 Component Governance Auto-Remediation
+
+# Generic workflow for resolving S360 Component Governance (OSS vulnerability) KPI items.
+# Queries S360 for action items, determines safe package versions via ADO CG alerts,
+# patches .csproj / Directory.Packages.props files, and opens ADO pull requests.
+#
+# Required secrets:
+#   ADO_PAT         - Azure DevOps Personal Access Token (Code: Read & Write, Pull Requests: Read & Write)
+#   AZURE_CLIENT_ID - Service principal client ID for S360 API auth (or use S360_BEARER_TOKEN directly)
+#   AZURE_TENANT_ID - AAD tenant ID
+#   AZURE_CLIENT_SECRET - Service principal secret
+#
+# Optional secrets:
+#   S360_BEARER_TOKEN - Pre-obtained bearer token (skips AAD login if set)
+
+on:
+  workflow_dispatch:
+    inputs:
+      service_id:
+        description: 'S360 Service ID (GUID)'
+        required: true
+        default: 'ffddd623-f548-4b8e-a170-54392eeaf515'
+      kpi_id:
+        description: 'S360 KPI ID (GUID)'
+        required: true
+        default: '928b7015-db58-41a3-94ea-ab73c7bb9f4d'
+      assignee_alias:
+        description: 'Filter by assignee alias (leave empty for all)'
+        required: false
+        default: ''
+      sla_filter:
+        description: 'Which SLA states to remediate'
+        required: false
+        default: 'OutOfSla'
+        type: choice
+        options:
+          - OutOfSla
+          - ApproachingSla
+          - All
+      dry_run:
+        description: 'Dry run — query and plan only, no PRs created'
+        required: false
+        default: 'false'
+        type: boolean
+
+  schedule:
+    - cron: '0 9 * * 1'  # Every Monday at 09:00 UTC
+
+jobs:
+  remediate:
+    name: Remediate CG Action Items
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout automation repo
+        uses: actions/checkout@v4
+
+      - name: Install PowerShell modules
+        shell: pwsh
+        run: |
+          Set-PSRepository PSGallery -InstallationPolicy Trusted
+          Install-Module -Name powershell-yaml -Force -Scope CurrentUser
+
+      - name: Obtain S360 bearer token
+        id: auth
+        shell: pwsh
+        env:
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+          S360_BEARER_TOKEN: ${{ secrets.S360_BEARER_TOKEN }}
+        run: |
+          if ($env:S360_BEARER_TOKEN) {
+            Write-Host "Using pre-supplied S360 bearer token"
+            "token=$($env:S360_BEARER_TOKEN)" >> $env:GITHUB_OUTPUT
+          } else {
+            $body = @{
+              grant_type    = 'client_credentials'
+              client_id     = $env:AZURE_CLIENT_ID
+              client_secret = $env:AZURE_CLIENT_SECRET
+              scope         = 'https://management.azure.com/.default'
+            }
+            $resp = Invoke-RestMethod `
+              -Uri "https://login.microsoftonline.com/$($env:AZURE_TENANT_ID)/oauth2/v2.0/token" `
+              -Method POST -Body $body
+            "token=$($resp.access_token)" >> $env:GITHUB_OUTPUT
+          }
+
+      - name: Query S360 action items
+        id: query
+        shell: pwsh
+        env:
+          S360_TOKEN: ${{ steps.auth.outputs.token }}
+        run: |
+          $items = ./scripts/Get-S360ActionItems.ps1 `
+            -ServiceId   "${{ inputs.service_id    || 'ffddd623-f548-4b8e-a170-54392eeaf515' }}" `
+            -KpiId       "${{ inputs.kpi_id        || '928b7015-db58-41a3-94ea-ab73c7bb9f4d' }}" `
+            -Assignee    "${{ inputs.assignee_alias }}" `
+            -SlaFilter   "${{ inputs.sla_filter    || 'OutOfSla' }}" `
+            -BearerToken $env:S360_TOKEN
+
+          $items | ConvertTo-Json -Depth 10 | Out-File action-items.json
+          Write-Host "Found $($items.Count) remediable action items"
+          "count=$($items.Count)" >> $env:GITHUB_OUTPUT
+
+      - name: Remediate packages and open ADO PRs
+        if: steps.query.outputs.count > 0
+        shell: pwsh
+        env:
+          ADO_PAT: ${{ secrets.ADO_PAT }}
+        run: |
+          ./scripts/Invoke-S360CgRemediation.ps1 `
+            -ActionItemsFile action-items.json `
+            -AdoPat          $env:ADO_PAT `
+            -DryRun:("${{ inputs.dry_run }}" -eq 'true')
+
+      - name: Upload remediation report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: remediation-report-${{ github.run_id }}
+          path: remediation-report.json
+          if-no-files-found: ignore
